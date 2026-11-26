@@ -7,6 +7,11 @@ import { fileURLToPath } from 'node:url';
 
 import { AgyAcpAdapter, resolveAgyAcpConfig } from '../dist/core.js';
 
+// The mock agy binaries are executable shebang scripts ("#!"), which Windows cannot exec without
+// a shell. Spawned directly they fail with EFTYPE, so the mock-driven tests only run on POSIX.
+const SHEBANG_SKIP_ON_WINDOWS =
+  process.platform === 'win32' ? 'mock agy fixture needs shebang exec support (POSIX only)' : false;
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_AGY_PATH = path.join(__dirname, 'fixtures', 'fake-agy.mjs');
 fs.chmodSync(FAKE_AGY_PATH, 0o755);
@@ -19,7 +24,7 @@ async function collectChunks(iterable) {
   return chunks;
 }
 
-test('AgyAcpAdapter streams reasoning, parallel tool-calls, warm continuation, images, and isolates aux calls', async () => {
+test('AgyAcpAdapter streams reasoning, parallel tool-calls, warm continuation, images, and isolates aux calls', { skip: SHEBANG_SKIP_ON_WINDOWS }, async () => {
   const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-adapter-test-'));
   const cfg = resolveAgyAcpConfig({
     agyPath: FAKE_AGY_PATH,
@@ -241,7 +246,7 @@ test('AgyAcpAdapter streams reasoning, parallel tool-calls, warm continuation, i
   }
 });
 
-test('AgyAcpAdapter resets ACP session on prefix compaction (between turns and mid-turn) without regressing Context OS warm reuse', async () => {
+test('AgyAcpAdapter resets ACP session on prefix compaction (between turns and mid-turn) without regressing Context OS warm reuse', { skip: SHEBANG_SKIP_ON_WINDOWS }, async () => {
   const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-compaction-test-'));
   const cfg = resolveAgyAcpConfig({
     agyPath: FAKE_AGY_PATH,
@@ -515,7 +520,7 @@ test('AgyAcpAdapter resets ACP session on prefix compaction (between turns and m
   }
 });
 
-test('AgyAcpAdapter decomposes 6-step tool-loop usage so context occupancy stays ~18% instead of spiking to 100%', async () => {
+test('AgyAcpAdapter decomposes 6-step tool-loop usage so context occupancy stays ~18% instead of spiking to 100%', { skip: SHEBANG_SKIP_ON_WINDOWS }, async () => {
   const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-usage-test-'));
   const cfg = resolveAgyAcpConfig({
     agyPath: FAKE_AGY_PATH,
@@ -621,7 +626,7 @@ function muxFixture(t, idleTtlMs = 0) {
   }));
 }
 
-test('eight interleaved sessions share one ACP child and isolate permissions, MCP routes, streams and results', { timeout: 12000 }, async t => {
+test('eight interleaved sessions share one ACP child and isolate permissions, MCP routes, streams and results', { timeout: 12000, skip: SHEBANG_SKIP_ON_WINDOWS }, async t => {
   const turn = muxFixture(t);
   const members = Array.from({ length: 8 }, (_, i) => ({
     session: 'team-' + i,
@@ -652,7 +657,7 @@ test('eight interleaved sessions share one ACP child and isolate permissions, MC
   assert.equal(pids.size, 1);
 });
 
-test('idle close releases just the idle session while a sibling MCP call waits for DSH', { timeout: 8000 }, async t => {
+test('idle close releases just the idle session while a sibling MCP call waits for DSH', { timeout: 8000, skip: SHEBANG_SKIP_ON_WINDOWS }, async t => {
   const turn = muxFixture(t, 60);
   const tools = ['run_code', 'member_0'].map(name => ({ name, parameters: { type: 'object' } }));
   const start = user('CALL_PTC_MEMBER_0');
@@ -666,7 +671,7 @@ test('idle close releases just the idle session while a sibling MCP call waits f
   assert.equal(final.content[0].text, 'member=0 result=survived active=1');
 });
 
-test('process loss restores saved sessions, cold-replays unavailable sessions, and isolates forks', { timeout: 9000 }, async t => {
+test('process loss restores saved sessions, cold-replays unavailable sessions, and isolates forks', { timeout: 9000, skip: SHEBANG_SKIP_ON_WINDOWS }, async t => {
   const turn = muxFixture(t);
   const first = user('SAVE_FOR_LOAD');
   const saved = assistant(await turn('saved', [first]));
@@ -687,7 +692,7 @@ test('process loss restores saved sessions, cold-replays unavailable sessions, a
   assert.ok(resumed.content.every(b => !b.text.includes('historical load event')));
 });
 
-test('straggler parallel tools across batchWindowMs, multimodal tool images, mid-turn job notices, and hot model switch preserve warm session', { timeout: 10000 }, async () => {
+test('straggler parallel tools across batchWindowMs, multimodal tool images, mid-turn job notices, and hot model switch preserve warm session', { timeout: 10000, skip: SHEBANG_SKIP_ON_WINDOWS }, async () => {
   const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-straggler-test-'));
   const cfg = resolveAgyAcpConfig({
     agyPath: FAKE_AGY_PATH,

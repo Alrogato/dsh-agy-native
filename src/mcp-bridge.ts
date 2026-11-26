@@ -48,6 +48,224 @@ export function encodeMcpToolName(name: string, usedNames: Set<string>): string 
   return candidate;
 }
 
+/**
+ * Maximum serialized size of the session's tool declarations that `agy` will mount.
+ *
+ * Measured against `agy` 1.5.18 with `agy acp --stdio`: once the tool block (agy's own builtin
+ * declarations plus the eager MCP declarations) passes this cap, `agy` silently drops the largest
+ * declarations from `# <server> / Eager:` â€” the model then gets
+ * `error (invalid_args) tool <name> is not enabled for server dsh`.
+ */
+export const AGY_DECLARATION_BUDGET_BYTES = 101_200;
+
+/**
+ * Bytes reserved for `agy`'s builtin declarations before the MCP ones.
+ *
+ * 17 builtins measured at 23,673 B; an environment with extra MCP servers also declares
+ * `call_mcp_tool` (24,114 B). The reserve leaves headroom for future builtins.
+ */
+export const AGY_NATIVE_DECLARATION_RESERVE_BYTES = 28_000;
+
+/** `agy` rewrites every MCP tool description with this prefix before declaring it. */
+const AGY_DESCRIPTION_PREFIX = 'This is a tool from the dsh MCP server.\n';
+
+/** `agy` injects a `toolSummary` property into every MCP tool schema (measured ~440 B). */
+const AGY_INJECTED_TOOL_SUMMARY = {
+  type: 'STRING',
+  description:
+    "Brief 2-5 word noun phrase describing the specific task. Capitalize like a sentence. Some examples: 'Directory analysis', 'Web search', 'Git status check', 'Test execution', 'Code search'.",
+};
+
+/** JSON-Schema keywords `agy`/Gemini ignore or reject when converting to a function declaration. */
+const AGY_IGNORED_SCHEMA_KEYWORDS = new Set([
+  '$schema',
+  '$id',
+  '$ref',
+  'additionalProperties',
+  'const',
+  'default',
+  'deprecated',
+  'discriminator',
+  'examples',
+  'exclusiveMaximum',
+  'exclusiveMinimum',
+  'format',
+  'maxItems',
+  'maxLength',
+  'maximum',
+  'minItems',
+  'minLength',
+  'minimum',
+  'multipleOf',
+  'pattern',
+  'title',
+  'uniqueItems',
+]);
+
+/** Progressively tighter description caps applied only while the payload exceeds the budget. */
+const DESCRIPTION_LIMITS = [2_000, 1_600, 1_200, 1_000, 800, 700, 600, 500, 450, 400, 350, 300, 250, 200, 160, 120, 100, 80, 60, 40];
+
+/** Truncate a description to `limit` UTF-16 code units, never splitting a surrogate pair. */
+export function truncateDescription(text: string, limit: number): string {
+  if (!Number.isFinite(limit) || limit <= 0 || text.length <= limit) return text;
+  const tail = '...';
+  if (limit <= tail.length) return text.slice(0, limit);
+  let cut = text.slice(0, limit - tail.length);
+  // Never end on a lone high surrogate (would render as U+FFFD).
+  while (cut.length > 0 && /[\uD800-\uDBFF]/.test(cut.slice(-1))) {
+    cut = cut.slice(0, -1);
+  }
+  const space = cut.lastIndexOf(' ');
+  if (space > cut.length * 0.6) cut = cut.slice(0, space);
+  return `${cut.trimEnd()}${tail}`;
+}
+
+/**
+ * Schema containers whose keys are user-defined identifiers, never JSON-Schema keywords.
+ *
+ * `glob` declares a `pattern` parameter and `mem_save` a `title` parameter: treating those map keys
+ * as keywords deletes real tool arguments from the advertised schema.
+ */
+const SCHEMA_MAP_KEYWORDS = new Set([
+  'properties',
+  'patternProperties',
+  '$defs',
+  'definitions',
+  'dependentSchemas',
+]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Walk a JSON schema transforming only schema objects.
+ *
+ * Map-valued containers are traversed by value: their keys (tool parameter / definition names) are
+ * copied verbatim and only each entry's schema is transformed.
+ */
+function transformSchema(
+  node: unknown,
+  transform: (schema: Record<string, unknown>) => Record<string, unknown>,
+): unknown {
+  if (Array.isArray(node)) return node.map((item) => transformSchema(item, transform));
+  if (!isPlainObject(node)) return node;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(node)) {
+    if (SCHEMA_MAP_KEYWORDS.has(key) && isPlainObject(value)) {
+      const mapped: Record<string, unknown> = {};
+      for (const [name, schema] of Object.entries(value)) {
+        mapped[name] = transformSchema(schema, transform);
+      }
+      out[key] = mapped;
+      continue;
+    }
+    out[key] = transformSchema(value, transform);
+  }
+  return transform(out);
+}
+
+/** Deep-copy a JSON schema without the keywords `agy` ignores or rejects. */
+export function stripAgyUnsupportedSchemaKeywords(parameters: unknown): Record<string, unknown> {
+  const stripped = transformSchema(parameters ?? {}, (schema) => {
+    const out: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(schema)) {
+      if (AGY_IGNORED_SCHEMA_KEYWORDS.has(key)) continue;
+      out[key] = value;
+    }
+    if (Array.isArray(out.required) && out.required.length === 0) delete out.required;
+    return out;
+  });
+  return isPlainObject(stripped) ? stripped : {};
+}
+
+/** Cap every property description inside a schema, keeping the argument contract intact. */
+function capSchemaDescriptions(parameters: Record<string, unknown>, limit: number): Record<string, unknown> {
+  const capped = transformSchema(parameters, (schema) => {
+    if (typeof schema.description !== 'string') return schema;
+    return { ...schema, description: truncateDescription(schema.description, limit) };
+  });
+  return isPlainObject(capped) ? capped : {};
+}
+
+function upperCaseSchemaTypes(node: unknown): unknown {
+  return transformSchema(node, (schema) => {
+    if (typeof schema.type !== 'string') return schema;
+    return { ...schema, type: schema.type.toUpperCase() };
+  });
+}
+
+/**
+ * Estimate the declaration `agy` builds for one MCP tool: encoded name, prefixed description,
+ * upper-cased schema types and the injected `toolSummary` property.
+ */
+export function estimateAgyDeclarationBytes(tool: ToolSchema): number {
+  const parameters = upperCaseSchemaTypes(
+    stripAgyUnsupportedSchemaKeywords(tool.parameters ?? { type: 'object', properties: {} }),
+  ) as Record<string, unknown>;
+  const properties = (parameters.properties ?? {}) as Record<string, unknown>;
+  const required = Array.isArray(parameters.required) ? parameters.required : [];
+  const description = `${AGY_DESCRIPTION_PREFIX}${tool.description ?? ''}`;
+  const declaration = {
+    name: `mcp_${MCP_SERVER_NAME}_${encodeMcpToolName(tool.name, new Set())}`,
+    description,
+    parameters: {
+      ...parameters,
+      properties: { ...properties, toolSummary: AGY_INJECTED_TOOL_SUMMARY },
+      required: [...required, 'toolSummary'],
+    },
+  };
+  return Buffer.byteLength(JSON.stringify(declaration), 'utf8');
+}
+
+export interface CompactToolSchemasOptions {
+  /** Total declaration bytes available for the MCP tools (defaults to the budget minus the reserve). */
+  totalBudgetBytes?: number;
+}
+
+/**
+ * Shrink the tool schemas advertised over MCP so `agy` keeps every one of them mounted.
+ *
+ * The payload is returned untouched while it fits; otherwise JSON-Schema keywords `agy` ignores are
+ * stripped and the longest descriptions are progressively truncated until the estimated
+ * declaration payload fits. Only description strings change â€” names, properties and `required`
+ * stay intact, so `tools/call` still maps back to the original `ToolSchema`.
+ */
+export function compactMcpToolSchemas(
+  tools: readonly ToolSchema[],
+  opts: CompactToolSchemasOptions = {},
+): ToolSchema[] {
+  const budget =
+    opts.totalBudgetBytes ?? AGY_DECLARATION_BUDGET_BYTES - AGY_NATIVE_DECLARATION_RESERVE_BYTES;
+  const total = (candidate: readonly ToolSchema[]) =>
+    candidate.reduce((sum, tool) => sum + estimateAgyDeclarationBytes(tool), 0);
+
+  // Nothing to do while agy can mount the payload as-is: keep every description intact.
+  if (total(tools) <= budget) return tools.map((tool) => ({ ...tool }));
+
+  const normalized: ToolSchema[] = tools.map((tool) => ({
+    ...tool,
+    parameters: stripAgyUnsupportedSchemaKeywords(tool.parameters ?? { type: 'object', properties: {} }),
+  }));
+  if (total(normalized) <= budget) return normalized;
+
+  let best = normalized;
+  for (const limit of DESCRIPTION_LIMITS) {
+    const propertyLimit = Math.max(40, Math.min(240, Math.round(limit / 3)));
+    const candidate = normalized.map((tool) => ({
+      ...tool,
+      description: truncateDescription(tool.description ?? '', limit),
+      parameters: capSchemaDescriptions(
+        tool.parameters as Record<string, unknown>,
+        propertyLimit,
+      ),
+    }));
+    best = candidate;
+    if (total(candidate) <= budget) return candidate;
+  }
+  return best;
+}
+
 /** Compute a deterministic fingerprint over active tool schemas so we detect schema changes. */
 export function computeToolsFingerprint(tools: readonly ToolSchema[] | undefined): string {
   if (!tools || tools.length === 0) return 'none';
@@ -104,6 +322,10 @@ export class McpSessionEndpoint {
 
   #tools: readonly ToolSchema[] = [];
   #mcpToDsh = new Map<string, ToolSchema>();
+  #advertised = new Map<
+    string,
+    { name: string; description: string; inputSchema: Record<string, unknown> }
+  >();
   #callSeq = 0;
 
   readonly #pendingById = new Map<string, PendingMcpToolCall>();
@@ -144,12 +366,30 @@ export class McpSessionEndpoint {
   setTools(tools: readonly ToolSchema[] | undefined): void {
     this.#tools = tools ?? [];
     this.#mcpToDsh.clear();
+    this.#advertised.clear();
 
     const used = new Set<string>();
     for (const tool of this.#tools) {
       const mcpName = encodeMcpToolName(tool.name, used);
       this.#mcpToDsh.set(mcpName, tool);
     }
+
+    // `agy` silently drops the largest declarations once its per-session tool budget is exceeded,
+    // so advertise a payload it can mount in full. `tools/call` keeps resolving through `#mcpToDsh`,
+    // preserving the round-trip to the original DSH schema.
+    const compacted = compactMcpToolSchemas(this.#tools);
+    compacted.forEach((schema, index) => {
+      const mcpName = [...this.#mcpToDsh.keys()][index];
+      if (!mcpName) return;
+      this.#advertised.set(mcpName, {
+        name: mcpName,
+        description: schema.description ?? '',
+        inputSchema: (schema.parameters ?? { type: 'object', properties: {} }) as Record<
+          string,
+          unknown
+        >,
+      });
+    });
   }
 
   get hasTools(): boolean {
@@ -290,12 +530,7 @@ export class McpSessionEndpoint {
     }
 
     if (msg.method === 'tools/list') {
-      const tools = [...this.#mcpToDsh.entries()].map(([mcpName, schema]) => ({
-        name: mcpName,
-        description: schema.description ?? '',
-        inputSchema: schema.parameters ?? { type: 'object', properties: {} },
-      }));
-      sendResult({ tools });
+      sendResult({ tools: [...this.#advertised.values()] });
       return;
     }
 

@@ -32,13 +32,20 @@ export {
 } from './catalog.js';
 
 export {
+  AGY_DECLARATION_BUDGET_BYTES,
+  AGY_NATIVE_DECLARATION_RESERVE_BYTES,
   LoopbackMcpBridge,
   MCP_SERVER_NAME,
   McpSessionEndpoint,
+  compactMcpToolSchemas,
   computeToolsFingerprint,
   encodeMcpToolName,
+  estimateAgyDeclarationBytes,
   sanitizeMcpToolArguments,
+  stripAgyUnsupportedSchemaKeywords,
+  truncateDescription,
   truncateToolOutputUtf8,
+  type CompactToolSchemasOptions,
 } from './mcp-bridge.js';
 
 export {

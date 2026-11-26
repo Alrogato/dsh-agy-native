@@ -9,10 +9,15 @@ import { Context } from '@deepseek-ai/cordis';
 import LlmRuntime, { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import AgyAcpPlugin from '../dist/index.js';
 
+// The mock agy binaries are executable shebang scripts ("#!"), which Windows cannot exec without
+// a shell. Spawned directly they fail with EFTYPE, so the mock-driven tests only run on POSIX.
+const SHEBANG_SKIP_ON_WINDOWS =
+  process.platform === 'win32' ? 'mock agy fixture needs shebang exec support (POSIX only)' : false;
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_AGY_PATH = path.join(__dirname, 'fixtures', 'fake-agy.mjs');
 
-test('dsh-agy-native mounts cleanly in real Cordis + @deepseek-ai/dsh-llm LlmRuntime and unloads cleanly', async (t) => {
+test('dsh-agy-native mounts cleanly in real Cordis + @deepseek-ai/dsh-llm LlmRuntime and unloads cleanly', { skip: SHEBANG_SKIP_ON_WINDOWS }, async (t) => {
   const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cordis-test-'));
   const ctx = new Context();
   t.after(async () => {
