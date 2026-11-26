@@ -1,6 +1,6 @@
 {
   "name": "dsh-agy-native",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "TOS-safe native DeepSeek Harness LLM adapter for Google AI Pro/Ultra subscriptions via the official Antigravity CLI (agy acp)",
   "type": "module",
   "license": "MIT",
@@ -39,7 +39,7 @@
   "scripts": {
     "build": "tsc",
     "test": "npm run build && node --test --test-concurrency=1 test/*.test.mjs",
-    "test:live": "npm run build && DSH_AGY_LIVE_TEST=1 node --test --test-concurrency=1 test/live-agy.test.mjs",
+    "test:live": "npm run build && DSH_AGY_LIVE_TEST=1 node --test --test-concurrency=1 test/live-*.test.mjs",
     "doctor": "npm run build && node dist/cli.js doctor",
     "prepack": "npm run build",
     "prepare": "npm run build"
@@ -67,11 +67,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/weijiafu14/dsh-agy-native.git"
+    "url": "git+https://github.com/Alrogato/dsh-agy-native.git"
   },
-  "homepage": "https://github.com/weijiafu14/dsh-agy-native#readme",
+  "homepage": "https://github.com/Alrogato/dsh-agy-native#readme",
   "bugs": {
-    "url": "https://github.com/weijiafu14/dsh-agy-native/issues"
+    "url": "https://github.com/Alrogato/dsh-agy-native/issues"
   },
   "keywords": [
     "dsh",

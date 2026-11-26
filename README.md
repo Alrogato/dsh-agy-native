@@ -10,6 +10,19 @@
 
 ---
 
+## About This Fork
+
+This repository is a hardened fork of [`weijiafu14/dsh-agy-native`](https://github.com/weijiafu14/dsh-agy-native) maintained by [@Alrogato](https://github.com/Alrogato) for heavy DeepSeek Harness (`dsh`) agentic workflows on Windows and POSIX — specifically large MCP tool catalogs (60+ eager tools) and long multi-turn sessions running over `agy acp --stdio`. Installation, configuration, and provider behavior are unchanged; this fork only hardens the bridge and replay paths that break under that load. Version `0.2.2` carries the fixes below, with upstream attribution preserved.
+
+| Enhancement | Upstream Symptom | How This Fork Solves It |
+|---|---|---|
+| **Session-budget schema compaction** (`src/mcp-bridge.ts`) | Once `agy` builtins (~24 KB) plus eager MCP declarations exceed `agy`'s ~101.2 KB per-session byte budget, `agy` silently drops the largest tools and calls fail with `error (invalid_args) tool <name> is not enabled for server dsh`. | Strips ignored JSON-Schema keywords and progressively caps long descriptions **only when needed**, so all 67+ DSH tools mount eagerly while `tools/call` still round-trips to the original `ToolSchema`. |
+| **Parameter-safe schema traversal** (`src/mcp-bridge.ts`) | Stripping JSON-Schema keywords naively across every nested object deletes real tool parameters named `pattern`, `title`, `format`, or `default` inside `properties` / `$defs`, breaking `glob`, `grep`, `mem_save`, and `workflow`. | Treats `properties`, `patternProperties`, `$defs`, `definitions`, and `dependentSchemas` as identifier maps whose keys are preserved verbatim; only schema keywords are stripped. |
+| **Bounded cold-replay `<conversation_history>`** (`src/session-sync.ts`) | On session restart/cold replay, one large historical `<tool_result>` (e.g. 300+ KB) pushes `<USER_REQUEST>` past `agy`'s ~192 KB single-prompt truncation cap, cutting off recent turns and `<current_input>`. | Bounds each historical `<tool_result>` (12 KiB head+tail) and the total `<conversation_history>` (96 KiB, trimming oldest tool outputs first), leaving `<current_input>` and warm-session prefix digests untouched. |
+| **Windows test & live-smoke portability** (`test/`) | The mock ACP tests exec a shebang fixture, which Windows cannot spawn, so the suite fails with `EFTYPE` on every Windows checkout. | Gates the POSIX-only mock tests cleanly on `win32` (0 spurious Windows failures) and adds `test/live-agy-eager-tools.test.mjs` to verify full-catalog eager mounting plus live `pwsh` execution against `agy acp --stdio`. |
+
+---
+
 ## Why `dsh-agy-native`?
 
 Third-party OAuth proxies that impersonate Antigravity clients directly against Google's internal `v1internal` endpoints face active prompt-fingerprint detection (`429 RESOURCE_EXHAUSTED` -> `403 TOS_VIOLATION` two-strike account bans). Meanwhile, naive CLI wrappers (`agy -p`) hide tool execution from DeepSeek Harness, breaking DSH approvals, subagents, and context orchestrators.
