@@ -503,6 +503,41 @@ export async function buildIncrementalPromptParts(opts: {
 }
 
 /**
+ * `agy` truncates the request prompt at roughly 192 KB (verified live: `<truncated 397290 bytes>`
+ * cut off `<current_input>` entirely), so a cold replay must bound what history may consume.
+ */
+const MAX_HISTORICAL_TOOL_RESULT_BYTES = 12 * 1024;
+const MAX_CONVERSATION_HISTORY_BYTES = 96 * 1024;
+const CONVERSATION_HISTORY_OVERHEAD_BYTES = 512;
+
+/** Slice a UTF-8 buffer without splitting a multi-byte sequence. */
+function sliceUtf8Bytes(buf: Buffer, start: number, end: number): string {
+  let from = Math.max(0, start);
+  let to = Math.min(buf.length, end);
+  while (from > 0 && from < buf.length && (buf[from]! & 0b1100_0000) === 0b1000_0000) from++;
+  while (to > 0 && to < buf.length && (buf[to]! & 0b1100_0000) === 0b1000_0000) to--;
+  return buf.subarray(Math.min(from, to), to).toString('utf8');
+}
+
+/**
+ * Bound one historical `<tool_result>` body, keeping head and tail around an explicit marker.
+ *
+ * A single 380 KB `plugin_manager` dump used to push `<current_input>` past `agy`'s prompt cap, which
+ * silently dropped the rest of the conversation.
+ */
+function truncateHistoricalToolResult(text: string, maxBytes: number): string {
+  const buf = Buffer.from(text, 'utf8');
+  if (buf.byteLength <= maxBytes) return text;
+
+  const marker = (omitted: number) => `[... omitted ${omitted} bytes from historical tool result ...]`;
+  const half = Math.max(256, Math.floor((maxBytes - 96) / 2));
+  const head = sliceUtf8Bytes(buf, 0, half);
+  const tail = sliceUtf8Bytes(buf, buf.byteLength - half, buf.byteLength);
+  const omitted = Math.max(0, buf.byteLength - Buffer.byteLength(head, 'utf8') - Buffer.byteLength(tail, 'utf8'));
+  return `${head}\n${marker(omitted)}\n${tail}`;
+}
+
+/**
  * Replay completed history as text and send current inputs with their live attachments.
  */
 export async function buildFullReplayPromptParts(opts: {
@@ -539,37 +574,67 @@ export async function buildFullReplayPromptParts(opts: {
   }
 
   if (splitIdx > 0) {
-    appendTextPart(
-      parts,
-      'Prior conversation history (treat prior tool calls and results as already completed; address the latest request at the end):\n<conversation_history>',
-    );
+    interface HistoryEntry {
+      text: string;
+      tool?: { header: string; body: string; footer: string };
+    }
+    const renderEntry = (entry: HistoryEntry): string =>
+      entry.tool
+        ? `${entry.tool.header}\n${entry.tool.body}\n${entry.tool.footer}`
+        : entry.text;
+    const entryBytes = (entry: HistoryEntry): number =>
+      Buffer.byteLength(renderEntry(entry), 'utf8');
+
+    const entries: HistoryEntry[] = [];
     for (let i = 0; i < splitIdx; i++) {
       const msg = nonSystem[i]!;
       if (msg.role === 'user') {
         const plain = blocksToPlainText(msg.content).trim();
         if (!plain) continue;
-        if (isAmbientContextMessage(msg)) {
-          appendTextPart(parts, `<runtime_context>\n${plain}\n</runtime_context>`);
-        } else {
-          appendTextPart(parts, '<user_turn>');
-          appendTextPart(parts, plain);
-          appendTextPart(parts, '</user_turn>');
-        }
+        entries.push({
+          text: isAmbientContextMessage(msg)
+            ? `<runtime_context>\n${plain}\n</runtime_context>`
+            : `<user_turn>\n${plain}\n</user_turn>`,
+        });
       } else if (msg.role === 'developer') {
         const text = blocksToPlainText(msg.content).trim();
-        if (text) appendTextPart(parts, `<developer_context>\n${text}\n</developer_context>`);
+        if (text) entries.push({ text: `<developer_context>\n${text}\n</developer_context>` });
       } else if (msg.role === 'assistant') {
         const text = blocksToPlainText(msg.content).trim();
-        if (text) appendTextPart(parts, `<assistant_turn>\n${text}\n</assistant_turn>`);
+        if (text) entries.push({ text: `<assistant_turn>\n${text}\n</assistant_turn>` });
       } else if (msg.role === 'tool') {
         const toolMsg = msg as ToolResultMessage;
-        const text = blocksToPlainText(toolMsg.content);
-        appendTextPart(
-          parts,
-          `<tool_result id="${toolMsg.toolCallId}" status="${toolMsg.isError ? 'error' : 'ok'}">\n${text}\n</tool_result>`,
-        );
+        entries.push({
+          text: '',
+          tool: {
+            header: `<tool_result id="${toolMsg.toolCallId}" status="${toolMsg.isError ? 'error' : 'ok'}">`,
+            body: truncateHistoricalToolResult(
+              blocksToPlainText(toolMsg.content),
+              MAX_HISTORICAL_TOOL_RESULT_BYTES,
+            ),
+            footer: '</tool_result>',
+          },
+        });
       }
     }
+
+    // Trim the oldest tool results first so `<current_input>` (added below) never gets squeezed out.
+    let historyBytes =
+      CONVERSATION_HISTORY_OVERHEAD_BYTES +
+      entries.reduce((sum, entry) => sum + entryBytes(entry), 0);
+    for (const entry of entries) {
+      if (historyBytes <= MAX_CONVERSATION_HISTORY_BYTES) break;
+      if (!entry.tool) continue;
+      const before = entryBytes(entry);
+      entry.tool.body = `[... historical tool result omitted: ${Buffer.byteLength(entry.tool.body, 'utf8')} bytes ...]`;
+      historyBytes -= before - entryBytes(entry);
+    }
+
+    appendTextPart(
+      parts,
+      'Prior conversation history (treat prior tool calls and results as already completed; address the latest request at the end):\n<conversation_history>',
+    );
+    for (const entry of entries) appendTextPart(parts, renderEntry(entry));
     appendTextPart(parts, '</conversation_history>');
   }
 

@@ -5,9 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
+
   AgyModelCatalog,
-  LoopbackMcpBridge,
-  McpSessionEndpoint,
+  LoopbackMcpBridge,  McpSessionEndpoint,
   buildCatalogEntries,
   buildFullReplayPromptParts,
   buildIncrementalPromptParts,
@@ -29,6 +29,11 @@ import {
   supportsProcessPerSession,
   truncateToolOutputUtf8,
 } from '../dist/core.js';
+
+// The mock agy binaries are executable shebang scripts ("#!"), which Windows cannot exec without
+// a shell. Spawned directly they fail with EFTYPE, so the mock-driven tests only run on POSIX.
+const SHEBANG_SKIP_ON_WINDOWS =
+  process.platform === 'win32' ? 'mock agy fixture needs shebang exec support (POSIX only)' : false;
 
 test('createSanitizedAgyEnv strips ambient API keys to preserve subscription OAuth', () => {
   const dirty = {
@@ -492,7 +497,7 @@ test('workspace guidelines match the registered bridge names, including PTC-only
   assert.doesNotMatch(empty, /mcp_dsh_\*/);
 });
 
-test('supportsProcessPerSession detects --process-per-session flag and falls back on older binaries', async () => {
+test('supportsProcessPerSession detects --process-per-session flag and falls back on older binaries', { skip: SHEBANG_SKIP_ON_WINDOWS }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-help-probe-'));
   const modernBin = path.join(dir, 'agy-modern');
   const legacyBin = path.join(dir, 'agy-legacy');
@@ -1062,4 +1067,73 @@ test('cold replay loads only current images and keeps consecutive teammate repor
   assert.doesNotMatch(history, /report|pixels/);
   assert.match(current, /Programmer report[\s\S]*Reviewer report[\s\S]*\[pixels\][\s\S]*Coordinator report/);
   assert.equal(current.match(/<user_message>/g)?.length, 3);
+});
+
+test('buildFullReplayPromptParts bounds historical tool results so current_input survives the agy prompt cap', async () => {
+  const assistant = (id, content) => ({
+    id,
+    role: 'assistant',
+    content,
+    source: { provider: 'agy-acp', model: 'gemini-4-carbon' },
+  });
+  const hugeResult = 'PLUGIN-TABLE-ROW '.repeat(26_000); // ~416 KB, like a real plugin_manager dump
+  const messages = [
+    { id: 'u1', role: 'user', content: [{ type: 'text', text: 'Investigate the workspace.' }], source: { kind: 'user' } },
+    assistant('a1', [
+      { type: 'text', text: 'Checking the plugin manager.' },
+      { type: 'tool-call', id: 'call_big', name: 'plugin_manager', arguments: '{"action":"list_plugins"}' },
+    ]),
+    {
+      id: 't1',
+      role: 'tool',
+      toolCallId: 'call_big',
+      content: [{ type: 'text', text: hugeResult }],
+      source: { kind: 'tool' },
+    },
+    assistant('a2', [{ type: 'text', text: 'The plugin list was huge but nothing looked broken.' }]),
+    {
+      id: 'u2',
+      role: 'user',
+      content: [{ type: 'text', text: 'FINAL-HUMAN-QUESTION: summarise the plugins you saw.' }],
+      source: { kind: 'user' },
+    },
+  ];
+
+  const parts = await buildFullReplayPromptParts({ messages });
+  const text = parts.map((part) => (part.type === 'text' ? part.text : '')).join('\n');
+  const bytes = Buffer.byteLength(text, 'utf8');
+
+  assert.ok(bytes < 160 * 1024, `replayed prompt is ${bytes} bytes; agy truncates around 192 KB`);
+  assert.match(text, /\[\.\.\. omitted \d+ bytes from historical tool result \.\.\.\]/);
+  assert.match(text, /<conversation_history>/);
+  assert.match(text, /<\/conversation_history>/);
+  assert.match(text, /The plugin list was huge but nothing looked broken\./);
+
+  const current = text.slice(text.indexOf('<current_input>'));
+  assert.match(current, /FINAL-HUMAN-QUESTION: summarise the plugins you saw\./);
+  assert.equal(current.includes('PLUGIN-TABLE-ROW'), false, 'current_input must not swallow history');
+
+  // Many medium results: the total history budget trims the oldest results first.
+  const many = [{ id: 'u0', role: 'user', content: [{ type: 'text', text: 'start' }], source: { kind: 'user' } }];
+  for (let i = 0; i < 20; i++) {
+    many.push(assistant(`a-${i}`, [{ type: 'tool-call', id: `call_${i}`, name: 'read', arguments: '{}' }]));
+    many.push({
+      id: `t-${i}`,
+      role: 'tool',
+      toolCallId: `call_${i}`,
+      content: [{ type: 'text', text: `RESULT-${i}-` + 'x'.repeat(10 * 1024) }],
+      source: { kind: 'tool' },
+    });
+  }
+  many.push({ id: 'u-last', role: 'user', content: [{ type: 'text', text: 'LAST-QUESTION' }], source: { kind: 'user' } });
+
+  const manyParts = await buildFullReplayPromptParts({ messages: many });
+  const manyText = manyParts.map((part) => (part.type === 'text' ? part.text : '')).join('\n');
+  assert.ok(Buffer.byteLength(manyText, 'utf8') < 160 * 1024);
+  assert.match(manyText.slice(manyText.indexOf('<current_input>')), /LAST-QUESTION/);
+  // The oldest result is trimmed harder than the newest one.
+  assert.ok(
+    manyText.indexOf('RESULT-19-') > manyText.indexOf('RESULT-0-'),
+    'newest history must be preserved while the oldest is compacted',
+  );
 });
